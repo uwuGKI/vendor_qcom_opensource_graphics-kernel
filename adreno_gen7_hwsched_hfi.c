@@ -153,6 +153,26 @@ static void log_profiling_info(struct adreno_device *adreno_dev, u32 *rcvd)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
 	context = kgsl_context_get(device, cmd->ctxt_id);
+	{
+		struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(context);
+		static int s_retire_log;
+		if (co) {
+			aston_kgsl_obs_begin();
+			atomic64_inc(&co->retire_cnt);
+			WRITE_ONCE(co->last_retire_ts, cmd->ts);
+			WRITE_ONCE(co->last_retire_ns, ktime_get_ns());
+			aston_kgsl_obs_end();
+		} else {
+			aston_kgsl_obs_begin();
+			atomic64_inc(&g_aston_kgsl_obs.orphan_retire_cnt);
+			aston_kgsl_obs_end();
+		}
+		if (s_retire_log < 16) {
+			s_retire_log++;
+			dev_info(device->dev, "F2H_MSG_TS_RETIRE[%d]: ctxt_id=%u ts=%u ctx_valid=%d\n",
+				 s_retire_log, cmd->ctxt_id, cmd->ts, context ? 1 : 0);
+		}
+	}
 	if (context == NULL)
 		return;
 
@@ -566,6 +586,9 @@ static void process_ctx_bad(struct adreno_device *adreno_dev)
 {
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
 
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.ctx_bad_cnt);
+	aston_kgsl_obs_end();
 	if (GMU_VER_MINOR(gmu->ver.hfi) < 2)
 		log_gpu_fault_legacy(adreno_dev);
 	else
@@ -1793,7 +1816,34 @@ static int send_context_register(struct adreno_device *adreno_dev,
 	cmd.ctxt_idr = context->id;
 	cmd.ctxt_bank = kgsl_mmu_pagetable_get_context_bank(pt, context);
 
-	return gen7_hfi_send_cmd_async(adreno_dev, &cmd);
+	{
+		static int s_hfi_reg_log, s_hfi_reg_err;
+		bool do_hfi_log = (s_hfi_reg_log < 24);
+		if (do_hfi_log) {
+			s_hfi_reg_log++;
+			dev_info(KGSL_DEVICE(adreno_dev)->dev,
+				 "H2F_MSG_REGISTER_CONTEXT[%d] enter: ctxt_id=%u cb=%u asid=%d pt_addr=0x%llx\n",
+				 s_hfi_reg_log, cmd.ctxt_id, cmd.ctxt_bank, asid, (unsigned long long)cmd.pt_addr);
+		}
+		ret = gen7_hfi_send_cmd_async(adreno_dev, &cmd);
+		{
+			struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(context);
+			if (co) {
+				aston_kgsl_obs_begin();
+				WRITE_ONCE(co->pt_addr, cmd.pt_addr);
+				WRITE_ONCE(co->reg_rc, ret);
+				aston_kgsl_obs_end();
+			}
+		}
+		if (do_hfi_log || (ret && s_hfi_reg_err < 16)) {
+			if (ret && !do_hfi_log)
+				s_hfi_reg_err++;
+			dev_info(KGSL_DEVICE(adreno_dev)->dev,
+				 "H2F_MSG_REGISTER_CONTEXT[%d] done: ctxt_id=%u rc=%d\n",
+				 s_hfi_reg_log, cmd.ctxt_id, ret);
+		}
+	}
+	return ret;
 }
 
 static int send_context_pointers(struct adreno_device *adreno_dev,
@@ -2263,14 +2313,50 @@ skipib:
 		ret = gen7_hfi_dispatch_queue_write(adreno_dev,
 			HFI_DSP_ID_0 + drawobj->context->gmu_dispatch_queue,
 			(u32 *)cmd, cmdobj, &time);
+	{
+		struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(drawobj->context);
+		if (co) {
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(co->last_qwrite_rc, ret);
+			if (!ret) {
+				atomic64_inc(&co->qwrite_ok_cnt);
+				WRITE_ONCE(co->last_qwrite_ts, drawobj->timestamp);
+				WRITE_ONCE(co->last_qwrite_ns, ktime_get_ns());
+			}
+			aston_kgsl_obs_end();
+		}
+	}
 	if (ret)
 		return ret;
 
 	/* Send interrupt to GMU to receive the message */
 	gmu_core_regwrite(KGSL_DEVICE(adreno_dev), GEN7_GMU_HOST2GMU_INTR_SET,
 		DISPQ_IRQ_BIT(get_irq_bit(adreno_dev, drawobj)));
+	{
+		struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(drawobj->context);
+		if (co) {
+			aston_kgsl_obs_begin();
+			atomic64_inc(&co->doorbell_cnt);
+			WRITE_ONCE(co->last_doorbell_ns, ktime_get_ns());
+			aston_kgsl_obs_end();
+		}
+	}
 
-	return process_hw_fence_queue(adreno_dev, drawctxt, drawobj->timestamp);
+	ret = process_hw_fence_queue(adreno_dev, drawctxt, drawobj->timestamp);
+	{
+		struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(drawobj->context);
+		if (co) {
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(co->last_send_ret, ret);
+			WRITE_ONCE(co->last_send_done_ns, ktime_get_ns());
+			if (!ret)
+				atomic64_inc(&co->send_done_cnt);
+			else
+				atomic64_inc(&co->send_err_cnt);
+			aston_kgsl_obs_end();
+		}
+	}
+	return ret;
 }
 
 int gen7_hwsched_send_recurring_cmdobj(struct adreno_device *adreno_dev,

@@ -1771,18 +1771,38 @@ static bool adreno_hwsched_do_fault(struct adreno_device *adreno_dev)
 	if (fault == 0)
 		return false;
 
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.recov_enter_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_recov_enter_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
 	mutex_lock(&device->mutex);
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.recov_lock_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_recov_lock_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
 
 	if (test_bit(ADRENO_HWSCHED_CTX_BAD_LEGACY, &hwsched->flags))
 		adreno_hwsched_reset_and_snapshot_legacy(adreno_dev, fault);
 	else
 		adreno_hwsched_reset_and_snapshot(adreno_dev, fault);
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.reset_done_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_reset_done_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
 
 	adreno_hwsched_replay(adreno_dev);
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.replay_done_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_replay_done_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
 
 	adreno_hwsched_trigger(adreno_dev);
 
 	mutex_unlock(&device->mutex);
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.recov_done_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_recov_done_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
 
 	return true;
 }
@@ -1832,6 +1852,12 @@ void adreno_hwsched_fault(struct adreno_device *adreno_dev,
 {
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 	u32 curr = atomic_read(&hwsched->fault);
+
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.fault_enter_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_fault_mask, fault);
+	WRITE_ONCE(g_aston_kgsl_obs.last_fault_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
 
 	atomic_set(&hwsched->fault, curr | fault);
 

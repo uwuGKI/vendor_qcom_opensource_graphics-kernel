@@ -1322,8 +1322,14 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 	if (IS_ERR_OR_NULL(regulator))
 		return 0;
 
-	ret = wait_for_completion_timeout(&pwr->cx_gdsc_gate, msecs_to_jiffies(5000));
-	if (!ret) {
+	/*
+	 * A shared CX vote can keep the rail on after our disable. In that
+	 * case the regulator core does not issue a DISABLE notification.
+	 * Wait for the collapse callback only when CX is no longer enabled.
+	 */
+	if (!completion_done(&pwr->cx_gdsc_gate) &&
+	    regulator_is_enabled(regulator) <= 0 &&
+	    !wait_for_completion_timeout(&pwr->cx_gdsc_gate, msecs_to_jiffies(5000))) {
 		dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
 		/* Dump the cx regulator consumer list */
 		qcom_clk_dump(NULL, regulator, false);

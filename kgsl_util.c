@@ -11,7 +11,9 @@
 #include <linux/device.h>
 #include <linux/firmware.h>
 #include <linux/ktime.h>
+#include <linux/dma-mapping.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/qcom_scm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -115,11 +117,28 @@ int kgsl_zap_shader_load(struct device *dev, const char *name)
 	if (ret)
 		return ret;
 
+	{
+		struct device_node *scm_np = of_find_compatible_node(NULL, NULL, "qcom,scm");
+		if (scm_np) {
+			struct platform_device *scm_pdev = of_find_device_by_node(scm_np);
+			if (scm_pdev) {
+				dma_coerce_mask_and_coherent(&scm_pdev->dev, DMA_BIT_MASK(64));
+				put_device(&scm_pdev->dev);
+			}
+			of_node_put(scm_np);
+		}
+	}
 	ret = request_firmware(&fw, name, dev);
+	if (ret && !strcmp(name, "a740_zap.mbn")) {
+		name = "a740_zap.mdt";
+		ret = request_firmware(&fw, name, dev);
+	}
 	if (ret) {
-		dev_err(dev, "Couldn't load the firmware %s\n", name);
+		dev_err(dev, "Couldn't load the firmware %s (rc=%d)\n", name, ret);
 		return ret;
 	}
+	dev_info(dev, "kgsl_zap_shader_load: loaded %s (%zu bytes) -> phys=%pa\n",
+		 name, fw->size, &res.start);
 
 	mem_size = qcom_mdt_get_size(fw);
 	if (mem_size < 0) {
@@ -148,6 +167,7 @@ int kgsl_zap_shader_load(struct device *dev, const char *name)
 	}
 
 	ret = qcom_scm_pas_auth_and_reset(GPU_PASID);
+	dev_info(dev, "kgsl_zap_shader_load: pas_auth_and_reset rc=%d\n", ret);
 
 out:
 	if (mem_region)

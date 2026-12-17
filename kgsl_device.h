@@ -439,6 +439,7 @@ struct kgsl_context {
 	struct list_head faults;
 	/** @fault_lock: Mutex to protect faults */
 	struct mutex fault_lock;
+	int aston_obs_slot;
 };
 
 #define _context_comm(_c) \
@@ -1095,6 +1096,148 @@ static inline bool kgsl_context_is_lpac(struct kgsl_context *context)
 		return false;
 
 	return (context->flags & KGSL_CONTEXT_LPAC) ? true : false;
+}
+
+#include <linux/atomic.h>
+#include <linux/seqlock.h>
+#include <linux/smp.h>
+#include <linux/spinlock.h>
+
+#define ASTON_KGSL_CTX_OBS_MAX 64
+
+struct aston_kgsl_ctx_obs {
+	u32 ctxt_id;
+	u32 active;
+	u32 detached;
+	u64 create_gen;
+	int pid;
+	char comm[16];
+	u64 pt_addr;
+	int reg_rc;
+	atomic64_t submit_cnt;
+	atomic64_t submit_ok_cnt;
+	atomic64_t submit_err_cnt;
+	atomic64_t submit_obj_cnt;
+	u32 last_submit_ts;
+	u32 last_numcmds;
+	u32 last_numobjs;
+	u32 last_numsyncs;
+	long last_submit_rc;
+	u64 last_submit_ns;
+	atomic64_t qwrite_ok_cnt;
+	int last_qwrite_rc;
+	u32 last_qwrite_ts;
+	u64 last_qwrite_ns;
+	atomic64_t doorbell_cnt;
+	u64 last_doorbell_ns;
+	atomic64_t send_done_cnt;
+	atomic64_t send_err_cnt;
+	int last_send_ret;
+	u64 last_send_done_ns;
+	atomic64_t retire_cnt;
+	u32 last_retire_ts;
+	u64 last_retire_ns;
+};
+
+struct aston_kgsl_obs_state {
+	raw_spinlock_t lock;
+	seqcount_t obs_seq;
+	atomic64_t obs_enter_seq;
+	atomic64_t obs_exit_seq;
+	atomic_t ctx_alloc_idx;
+	atomic64_t ctx_create_seq;
+	atomic64_t ctx_slot_overflow;
+	atomic64_t orphan_retire_cnt;
+	u32 pt_ias;
+	u32 pt_oas;
+	u32 pt_coherent_walk;
+	u64 pt_pgsize_bitmap;
+	u64 pt_quirks;
+	u64 mmu_features;
+	atomic64_t map_calls;
+	atomic64_t map_fails;
+	atomic64_t nents_ne_orig_cnt;
+	atomic64_t map_size_mismatch_cnt;
+	atomic64_t map_2m_block_cnt;
+	u32 last_map_nents;
+	u32 last_map_orig_nents;
+	u64 last_map_req_bytes;
+	u64 last_map_done_bytes;
+	int last_map_prot;
+	u64 last_map_gpuaddr;
+	u64 last_map_ttbr0;
+	u32 boot_stage;
+	u64 boot_stage_ns;
+	int boot_last_rc;
+	int boot_pid;
+	int boot_tid;
+	int boot_cpu;
+	atomic64_t ap_call_seq;
+	u32 ap_substage;
+	int ap_cb;
+	int ap_pid;
+	int ap_tid;
+	int ap_cpu;
+	u64 ap_enter_ns;
+	u64 ap_stage_ns;
+	int ap_reg_rc;
+	int ap_clk_rc;
+	int ap_scm_rc1;
+	int ap_scm_rc2;
+	int ap_reg_dis_rc;
+	atomic64_t first_boot_cnt;
+	atomic64_t hwsched_boot_cnt;
+	atomic64_t power_off_cnt;
+	atomic64_t idle_check_cnt;
+	u32 last_disable_slumber;
+	atomic64_t ctx_bad_cnt;
+	atomic64_t fault_enter_cnt;
+	u32 last_fault_mask;
+	u64 last_fault_ns;
+	atomic64_t recov_enter_cnt;
+	u64 last_recov_enter_ns;
+	atomic64_t recov_lock_cnt;
+	u64 last_recov_lock_ns;
+	atomic64_t snap_skip_cnt;
+	u64 last_snap_ns;
+	atomic64_t reset_done_cnt;
+	u64 last_reset_done_ns;
+	atomic64_t replay_done_cnt;
+	u64 last_replay_done_ns;
+	atomic64_t recov_done_cnt;
+	u64 last_recov_done_ns;
+	atomic64_t iommu_fault_cnt;
+	u64 last_fault_iova;
+	int last_fault_flags;
+	struct aston_kgsl_ctx_obs ctx[ASTON_KGSL_CTX_OBS_MAX];
+};
+
+extern bool kgsl_aston_enable_iocoherency;
+extern bool kgsl_aston_skip_reaperture;
+extern struct aston_kgsl_obs_state g_aston_kgsl_obs;
+
+#define aston_kgsl_obs_begin() \
+	do { \
+		unsigned long __aston_obs_flags; \
+		raw_spin_lock_irqsave(&g_aston_kgsl_obs.lock, __aston_obs_flags); \
+		(void)atomic64_inc_return(&g_aston_kgsl_obs.obs_enter_seq); \
+		raw_write_seqcount_begin(&g_aston_kgsl_obs.obs_seq)
+
+#define aston_kgsl_obs_end() \
+		raw_write_seqcount_end(&g_aston_kgsl_obs.obs_seq); \
+		(void)atomic64_inc_return(&g_aston_kgsl_obs.obs_exit_seq); \
+		raw_spin_unlock_irqrestore(&g_aston_kgsl_obs.lock, __aston_obs_flags); \
+	} while (0)
+
+static inline struct aston_kgsl_ctx_obs *aston_kgsl_ctx_slot_ptr(struct kgsl_context *ctx)
+{
+	int sl;
+	if (!ctx)
+		return NULL;
+	sl = READ_ONCE(ctx->aston_obs_slot);
+	if (sl < 0 || sl >= ASTON_KGSL_CTX_OBS_MAX)
+		return NULL;
+	return &g_aston_kgsl_obs.ctx[sl];
 }
 
 #endif  /* __KGSL_DEVICE_H */

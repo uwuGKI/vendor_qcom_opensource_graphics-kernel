@@ -572,11 +572,11 @@ static int gen7_hwsched_gmu_power_off(struct adreno_device *adreno_dev)
 
 	gen7_hwsched_hfi_stop(adreno_dev);
 
+	gen7_rdpm_cx_freq_update(gmu, 0);
+
 	clk_bulk_disable_unprepare(gmu->num_clks, gmu->clks);
 
 	kgsl_pwrctrl_disable_cx_gdsc(device);
-
-	gen7_rdpm_cx_freq_update(gmu, 0);
 
 	kgsl_pwrctrl_set_state(device, KGSL_STATE_NONE);
 
@@ -590,22 +590,41 @@ error:
 	return ret;
 }
 
+static void aston_set_boot_stage(u32 stg, int rc)
+{
+	aston_kgsl_obs_begin();
+	WRITE_ONCE(g_aston_kgsl_obs.boot_stage, stg);
+	WRITE_ONCE(g_aston_kgsl_obs.boot_stage_ns, ktime_get_ns());
+	WRITE_ONCE(g_aston_kgsl_obs.boot_last_rc, rc);
+	WRITE_ONCE(g_aston_kgsl_obs.boot_pid, current->tgid);
+	WRITE_ONCE(g_aston_kgsl_obs.boot_tid, current->pid);
+	WRITE_ONCE(g_aston_kgsl_obs.boot_cpu, raw_smp_processor_id());
+	aston_kgsl_obs_end();
+}
+
 static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
 
+	aston_set_boot_stage(5, 0);
 	ret = kgsl_mmu_start(device);
-	if (ret)
+	if (ret) {
+		aston_set_boot_stage(5, ret);
 		goto err;
+	}
 
+	aston_set_boot_stage(6, 0);
 	ret = gen7_gmu_oob_set(device, oob_gpu);
-	if (ret)
+	if (ret) {
+		aston_set_boot_stage(6, ret);
 		goto err;
+	}
 
 	/* Clear the busy_data stats - we're starting over from scratch */
 	memset(&adreno_dev->busy_data, 0, sizeof(adreno_dev->busy_data));
 
+	aston_set_boot_stage(7, 0);
 	gen7_start(adreno_dev);
 
 	/* Re-initialize the coresight registers if applicable */
@@ -618,17 +637,22 @@ static int gen7_hwsched_gpu_boot(struct adreno_device *adreno_dev)
 
 	gen7_enable_gpu_irq(adreno_dev);
 
+	aston_set_boot_stage(8, 0);
 	ret = gen7_hwsched_cp_init(adreno_dev);
 	if (ret) {
+		aston_set_boot_stage(8, ret);
 		gen7_disable_gpu_irq(adreno_dev);
 		goto err;
 	}
 
+	aston_set_boot_stage(9, 0);
 	ret = gen7_hwsched_lpac_cp_init(adreno_dev);
 	if (ret) {
+		aston_set_boot_stage(9, ret);
 		gen7_disable_gpu_irq(adreno_dev);
 		goto err;
 	}
+	aston_set_boot_stage(10, 0);
 
 	/*
 	 * At this point it is safe to assume that we recovered. Setting
@@ -728,6 +752,18 @@ static int gen7_hwsched_boot(struct adreno_device *adreno_dev)
 	if (test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
 		return 0;
 
+	{
+		static int s_hwboot_log;
+		aston_set_boot_stage(20, 0);
+		aston_kgsl_obs_begin();
+		atomic64_inc(&g_aston_kgsl_obs.hwsched_boot_cnt);
+		aston_kgsl_obs_end();
+		if (s_hwboot_log < 16) {
+			s_hwboot_log++;
+			dev_info(device->dev, "gen7_hwsched_boot[%d]: enter\n", s_hwboot_log);
+		}
+	}
+
 	kgsl_pwrctrl_request_state(device, KGSL_STATE_ACTIVE);
 
 	adreno_hwsched_start(adreno_dev);
@@ -749,12 +785,25 @@ static int gen7_hwsched_boot(struct adreno_device *adreno_dev)
 		ret = gen7_hwsched_gmu_boot(adreno_dev);
 	}
 
-	if (ret)
+	if (ret) {
+		static int s_hwb_err1;
+		aston_set_boot_stage(20, ret);
+		if (s_hwb_err1 < 16) {
+			s_hwb_err1++;
+			dev_info(device->dev, "gen7_hwsched_boot: gmu_boot failed rc=%d\n", ret);
+		}
 		return ret;
+	}
 
 	ret = gen7_hwsched_gpu_boot(adreno_dev);
-	if (ret)
+	if (ret) {
+		static int s_hwb_err2;
+		if (s_hwb_err2 < 16) {
+			s_hwb_err2++;
+			dev_info(device->dev, "gen7_hwsched_boot: gpu_boot failed rc=%d\n", ret);
+		}
 		return ret;
+	}
 
 	kgsl_start_idle_timer(device);
 	kgsl_pwrscale_wake(device);
@@ -768,6 +817,14 @@ static int gen7_hwsched_boot(struct adreno_device *adreno_dev)
 	device->state = KGSL_STATE_ACTIVE;
 
 	kgsl_pwrctrl_set_state(device, KGSL_STATE_ACTIVE);
+	aston_set_boot_stage(22, ret);
+	{
+		static int s_hwboot_done_log;
+		if (s_hwboot_done_log < 16) {
+			s_hwboot_done_log++;
+			dev_info(device->dev, "gen7_hwsched_boot[%d]: done rc=%d\n", s_hwboot_done_log, ret);
+		}
+	}
 
 	return ret;
 }
@@ -783,27 +840,66 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
 
 	adreno_hwsched_start(adreno_dev);
 
+	aston_set_boot_stage(1, 0);
+	dev_info(device->dev, "gen7_first_boot: [1/5] microcode_read...\n");
 	ret = gen7_microcode_read(adreno_dev);
-	if (ret)
+	if (ret) {
+		aston_set_boot_stage(1, ret);
+		dev_err(device->dev, "gen7_first_boot: microcode_read failed rc=%d\n", ret);
 		return ret;
+	}
 
+	aston_set_boot_stage(2, 0);
+	dev_info(device->dev, "gen7_first_boot: [2/5] gen7_init + gmu_init...\n");
 	ret = gen7_init(adreno_dev);
-	if (ret)
+	if (ret) {
+		aston_set_boot_stage(2, ret);
 		return ret;
+	}
 
 	ret = gen7_hwsched_gmu_init(adreno_dev);
-	if (ret)
+	if (ret) {
+		aston_set_boot_stage(2, ret);
+		dev_err(device->dev, "gen7_first_boot: gmu_init failed rc=%d\n", ret);
 		return ret;
+	}
 
 	kgsl_pwrctrl_request_state(device, KGSL_STATE_ACTIVE);
 
+	aston_set_boot_stage(3, 0);
+	dev_info(device->dev, "gen7_first_boot: [3/5] gmu_first_boot...\n");
 	ret = gen7_hwsched_gmu_first_boot(adreno_dev);
-	if (ret)
+	if (ret) {
+		aston_set_boot_stage(3, ret);
+		dev_err(device->dev, "gen7_first_boot: gmu_first_boot failed rc=%d\n", ret);
 		return ret;
+	}
 
+	aston_set_boot_stage(40, 0);
+	dev_info(device->dev, "gen7_first_boot: [4/5] gpu_boot (mmu_start + gen7_start + cp_init)...\n");
+	if (READ_ONCE(kgsl_aston_skip_reaperture)) {
+		aston_set_boot_stage(42, 0);
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 9U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		aston_kgsl_obs_end();
+		dev_info(device->dev, "gen7_first_boot: [4/5] skip_reaperture=1 (keeping probe aperture)\n");
+	} else {
+		int ap_ret;
+		aston_set_boot_stage(41, 0);
+		ap_ret = kgsl_set_smmu_aperture(device, &device->mmu.iommu.user_context);
+		aston_set_boot_stage(43, ap_ret);
+	}
 	ret = gen7_hwsched_gpu_boot(adreno_dev);
-	if (ret)
+	if (ret) {
+		dev_err(device->dev, "gen7_first_boot: gpu_boot failed rc=%d\n", ret);
 		return ret;
+	}
+	aston_set_boot_stage(11, 0);
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.first_boot_cnt);
+	aston_kgsl_obs_end();
+	dev_info(device->dev, "gen7_first_boot: [5/5] Adreno 740v2 GMU + GPU UP AND RUNNING!\n");
 
 	adreno_get_bus_counters(adreno_dev);
 
@@ -838,7 +934,8 @@ static int gen7_hwsched_first_boot(struct adreno_device *adreno_dev)
 	 * the mutex held by other thread. Enable devfreq updates now as we are
 	 * done reading all firmware files.
 	 */
-	device->pwrscale.devfreq_enabled = true;
+	set_bit(GMU_DISABLE_SLUMBER, &device->gmu_core.flags);
+	device->pwrscale.devfreq_enabled = false;
 
 	device->pwrctrl.last_stat_updated = ktime_get();
 	device->state = KGSL_STATE_ACTIVE;
@@ -901,6 +998,16 @@ static int gen7_hwsched_power_off(struct adreno_device *adreno_dev)
 	if (!test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
 		return 0;
 
+	{
+		static int s_pwroff_log;
+		aston_kgsl_obs_begin();
+		atomic64_inc(&g_aston_kgsl_obs.power_off_cnt);
+		aston_kgsl_obs_end();
+		if (s_pwroff_log < 24) {
+			s_pwroff_log++;
+			dev_info(device->dev, "gen7_hwsched_power_off[%d]: ENTERING SLUMBER!\n", s_pwroff_log);
+		}
+	}
 	kgsl_pwrctrl_request_state(device, KGSL_STATE_SLUMBER);
 
 	/* process any profiling results that are available */
@@ -962,6 +1069,22 @@ static void hwsched_idle_check(struct work_struct *work)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 
 	mutex_lock(&device->mutex);
+	{
+		static int s_idle_log, s_sl_clear_log;
+		bool sl_dis = test_bit(GMU_DISABLE_SLUMBER, &device->gmu_core.flags);
+		aston_kgsl_obs_begin();
+		atomic64_inc(&g_aston_kgsl_obs.idle_check_cnt);
+		WRITE_ONCE(g_aston_kgsl_obs.last_disable_slumber, sl_dis ? 1U : 0U);
+		aston_kgsl_obs_end();
+		if (s_idle_log < 6 || (!sl_dis && s_sl_clear_log < 16)) {
+			if (s_idle_log < 6)
+				s_idle_log++;
+			else
+				s_sl_clear_log++;
+			dev_info(device->dev, "hwsched_idle_check[%d/%d]: disable_slumber=%d active_cnt=%d\n",
+				 s_idle_log, s_sl_clear_log, sl_dis ? 1 : 0, atomic_read(&device->active_cnt));
+		}
+	}
 
 	if (test_bit(GMU_DISABLE_SLUMBER, &device->gmu_core.flags))
 		goto done;

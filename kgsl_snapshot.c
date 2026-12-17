@@ -572,6 +572,16 @@ void kgsl_device_snapshot(struct kgsl_device *device,
 		struct kgsl_context *context,  struct kgsl_context *context_lpac,
 		bool gmu_fault)
 {
+	(void)context; (void)context_lpac;
+	device->snapshot_faultcount++;
+	device->gmu_fault = gmu_fault;
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.snap_skip_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_snap_ns, ktime_get_ns());
+	aston_kgsl_obs_end();
+	dev_err(device->dev, "kgsl_device_snapshot skipped (gmu_fault=%d, faultcount=%u)\n",
+		gmu_fault, device->snapshot_faultcount);
+	return;
 	struct kgsl_snapshot *snapshot;
 	struct timespec64 boot;
 
@@ -739,7 +749,7 @@ static int snapshot_release(struct kgsl_device *device,
 
 /* Dump the sysfs binary data to the user */
 static ssize_t snapshot_show(struct file *filep, struct kobject *kobj,
-	struct bin_attribute *attr, char *buf, loff_t off,
+	const struct bin_attribute *attr, char *buf, loff_t off,
 	size_t count)
 {
 	struct kgsl_device *device = kobj_to_device(kobj);

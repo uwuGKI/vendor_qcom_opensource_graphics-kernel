@@ -7,6 +7,8 @@
 #include <uapi/linux/sched/types.h>
 #include <linux/bitfield.h>
 #include <linux/ctype.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
@@ -336,7 +338,7 @@ static void kgsl_destroy_ion(struct kgsl_memdesc *memdesc)
 
 	if (metadata != NULL) {
 		remove_dmabuf_list(metadata);
-		dma_buf_unmap_attachment(metadata->attach, memdesc->sgt, DMA_BIDIRECTIONAL);
+		dma_buf_unmap_attachment_unlocked(metadata->attach, memdesc->sgt, DMA_BIDIRECTIONAL);
 		dma_buf_detach(metadata->dmabuf, metadata->attach);
 		dma_buf_put(metadata->dmabuf);
 		kfree(metadata);
@@ -723,6 +725,7 @@ int kgsl_context_init(struct kgsl_device_private *dev_priv,
 	context->dev_priv = dev_priv;
 	context->proc_priv = dev_priv->process_priv;
 	context->tid = task_pid_nr(current);
+	context->aston_obs_slot = -1;
 
 	ret = kgsl_sync_timeline_create(context);
 	if (ret) {
@@ -787,6 +790,15 @@ void kgsl_context_detach(struct kgsl_context *context)
 	if (test_and_set_bit(KGSL_CONTEXT_PRIV_DETACHED, &context->priv))
 		return;
 
+	{
+		struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(context);
+		if (co) {
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(co->detached, 1U);
+			WRITE_ONCE(co->active, 0U);
+			aston_kgsl_obs_end();
+		}
+	}
 	trace_kgsl_context_detach(device, context);
 
 	context->device->ftbl->drawctxt_detach(context);
@@ -2236,8 +2248,46 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 		}
 	}
 
-	result = device->ftbl->queue_cmds(dev_priv, context, drawobj,
-				i, &param->timestamp);
+	{
+		static int s_cmd_log, s_obj_log, s_cmd_err_log;
+		bool do_cmd_log = (s_cmd_log < 10 || (param->numobjs > 0 && s_obj_log < 12));
+		if (do_cmd_log) {
+			if (param->numobjs > 0)
+				s_obj_log++;
+			else
+				s_cmd_log++;
+			dev_info(device->dev, "kgsl_gpu_command[%d/%d] enter: pid=%d comm=%s ctx_id=%u numcmds=%u numobjs=%u\n",
+				 s_cmd_log, s_obj_log, current->pid, current->comm, context->id, param->numcmds, param->numobjs);
+		}
+		result = device->ftbl->queue_cmds(dev_priv, context, drawobj,
+					i, &param->timestamp);
+		{
+			struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(context);
+			if (co) {
+				aston_kgsl_obs_begin();
+				atomic64_inc(&co->submit_cnt);
+				if (result == 0)
+					atomic64_inc(&co->submit_ok_cnt);
+				else
+					atomic64_inc(&co->submit_err_cnt);
+				if (param->numobjs > 0)
+					atomic64_inc(&co->submit_obj_cnt);
+				WRITE_ONCE(co->last_submit_ts, param->timestamp);
+				WRITE_ONCE(co->last_numcmds, param->numcmds);
+				WRITE_ONCE(co->last_numobjs, param->numobjs);
+				WRITE_ONCE(co->last_numsyncs, param->numsyncs);
+				WRITE_ONCE(co->last_submit_rc, result);
+				WRITE_ONCE(co->last_submit_ns, ktime_get_ns());
+				aston_kgsl_obs_end();
+			}
+		}
+		if (do_cmd_log || (result && s_cmd_err_log < 16)) {
+			if (result && !do_cmd_log)
+				s_cmd_err_log++;
+			dev_info(device->dev, "kgsl_gpu_command[%d/%d] done: ctx_id=%u rc=%ld ts=%u\n",
+				 s_cmd_log, s_obj_log, context->id, result, param->timestamp);
+		}
+	}
 
 done:
 	/*
@@ -2531,10 +2581,44 @@ long kgsl_ioctl_drawctxt_create(struct kgsl_device_private *dev_priv,
 	trace_kgsl_context_create(dev_priv->device, context, param->flags);
 
 	/* Commit the pointer to the context in context_idr */
+	{
+		int sl, ci;
+		u64 cgen;
+		aston_kgsl_obs_begin();
+		sl = atomic_fetch_add(1, &g_aston_kgsl_obs.ctx_alloc_idx);
+		cgen = (u64)atomic64_inc_return(&g_aston_kgsl_obs.ctx_create_seq);
+		if (sl >= 0 && sl < ASTON_KGSL_CTX_OBS_MAX) {
+			struct aston_kgsl_ctx_obs *co = &g_aston_kgsl_obs.ctx[sl];
+			char comm_tmp[16];
+			strscpy(comm_tmp, current->comm, sizeof(comm_tmp));
+			WRITE_ONCE(co->create_gen, cgen);
+			WRITE_ONCE(co->ctxt_id, context->id);
+			WRITE_ONCE(co->pid, current->tgid);
+			for (ci = 0; ci < (int)sizeof(co->comm); ci++)
+				WRITE_ONCE(co->comm[ci], comm_tmp[ci]);
+			WRITE_ONCE(co->active, 1U);
+			WRITE_ONCE(co->detached, 0U);
+			WRITE_ONCE(context->aston_obs_slot, sl);
+		} else {
+			WRITE_ONCE(context->aston_obs_slot, -1);
+			atomic64_inc(&g_aston_kgsl_obs.ctx_slot_overflow);
+		}
+		aston_kgsl_obs_end();
+	}
 	write_lock(&device->context_lock);
 	idr_replace(&device->context_idr, context, context->id);
 	param->drawctxt_id = context->id;
 	write_unlock(&device->context_lock);
+	{
+		struct aston_kgsl_ctx_obs *co = aston_kgsl_ctx_slot_ptr(context);
+		static int s_ctx_log;
+		if (s_ctx_log < 8) {
+			s_ctx_log++;
+			dev_info(device->dev, "kgsl_drawctxt_create[%d]: pid=%d comm=%s ctx_id=%u slot=%d gen=%llu flags=0x%x\n",
+				 s_ctx_log, current->tgid, current->comm, context->id,
+				 READ_ONCE(context->aston_obs_slot), co ? READ_ONCE(co->create_gen) : 0ULL, param->flags);
+		}
+	}
 
 done:
 	return result;
@@ -2834,7 +2918,7 @@ static int memdesc_sg_virt(struct kgsl_memdesc *memdesc, unsigned long useraddr)
 		goto out;
 	}
 
-	npages = get_user_pages(useraddr, sglen, write, pages, NULL);
+	npages = get_user_pages(useraddr, sglen, write, pages);
 	mmap_read_unlock(current->mm);
 
 	ret = (npages < 0) ? (int)npages : 0;
@@ -3037,9 +3121,27 @@ static long _gpuobj_map_dma_buf(struct kgsl_device *device,
 			 iocoherent))
 		entry->memdesc.flags |= KGSL_MEMFLAGS_IOCOHERENT;
 
-	ret = kgsl_setup_dma_buf(device, pagetable, entry, dmabuf);
-	if (ret)
-		dma_buf_put(dmabuf);
+	{
+		static int s_imp_log, s_imp_err_log;
+		bool do_imp_log = (s_imp_log < 16);
+		if (do_imp_log) {
+			s_imp_log++;
+			dev_info(device->dev, "kgsl_gpuobj_import[%d] enter: pid=%d comm=%s exp=%s size=0x%zx flags=0x%llx\n",
+				 s_imp_log, current->pid, current->comm,
+				 dmabuf->exp_name ? dmabuf->exp_name : "null",
+				 dmabuf->size, (unsigned long long)entry->memdesc.flags);
+		}
+		ret = kgsl_setup_dma_buf(device, pagetable, entry, dmabuf);
+		if (ret)
+			dma_buf_put(dmabuf);
+		if (do_imp_log || (ret && s_imp_err_log < 16)) {
+			if (ret && !do_imp_log)
+				s_imp_err_log++;
+			dev_info(device->dev, "kgsl_gpuobj_import[%d] done: pid=%d comm=%s ret=%d sgt_nents=%u\n",
+				 s_imp_log, current->pid, current->comm, ret,
+				 (!ret && entry->memdesc.sgt) ? entry->memdesc.sgt->nents : 0U);
+		}
+	}
 
 	return ret;
 }
@@ -3286,7 +3388,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	entry->memdesc.flags &= ~((uint64_t) KGSL_MEMFLAGS_USE_CPU_MAP);
 	entry->memdesc.flags |= (uint64_t)KGSL_MEMFLAGS_USERMEM_ION;
 
-	sg_table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	sg_table = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
 
 	if (IS_ERR_OR_NULL(sg_table)) {
 		ret = PTR_ERR(sg_table);
@@ -3316,7 +3418,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 out:
 	if (ret) {
 		if (!IS_ERR_OR_NULL(sg_table))
-			dma_buf_unmap_attachment(attach, sg_table, DMA_BIDIRECTIONAL);
+			dma_buf_unmap_attachment_unlocked(attach, sg_table, DMA_BIDIRECTIONAL);
 
 		if (!IS_ERR_OR_NULL(attach))
 			dma_buf_detach(dmabuf, attach);
@@ -4417,7 +4519,7 @@ kgsl_mmap_memstore(struct file *file, struct kgsl_device *device,
 	if (vma->vm_flags & VM_WRITE)
 		return -EPERM;
 
-	vma->vm_flags &= ~VM_MAYWRITE;
+	vm_flags_clear(vma, VM_MAYWRITE);
 
 	if (memdesc->size  != vma_size) {
 		dev_err(device->dev, "Cannot partially map the memstore\n");
@@ -4426,7 +4528,7 @@ kgsl_mmap_memstore(struct file *file, struct kgsl_device *device,
 
 	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	vma->vm_private_data = memdesc;
-	vma->vm_flags |= memdesc->ops->vmflags;
+	vm_flags_set(vma, memdesc->ops->vmflags);
 	vma->vm_ops = &kgsl_memstore_vm_ops;
 	vma->vm_file = file;
 
@@ -4604,8 +4706,7 @@ static unsigned long set_svm_area(struct file *file,
 	 * Do additoinal constraints checking on the address. Passing MAP_FIXED
 	 * ensures that the address we want gets checked
 	 */
-	ret = current->mm->get_unmapped_area(file, addr, len, 0,
-		flags & MAP_FIXED);
+	ret = get_unmapped_area(NULL, addr, len, 0, flags & MAP_FIXED);
 
 	/* If it passes, attempt to set the region in the SVM */
 	if (!IS_ERR_VALUE(ret))
@@ -4705,7 +4806,7 @@ kgsl_get_unmapped_area(struct file *file, unsigned long addr,
 	}
 
 	if (!kgsl_memdesc_use_cpu_map(&entry->memdesc)) {
-		val = current->mm->get_unmapped_area(file, addr, len, 0, flags);
+		val = get_unmapped_area(NULL, addr, len, 0, flags & ~MAP_SHARED);
 		if (IS_ERR_VALUE(val))
 			dev_err_ratelimited(device->dev,
 					       "get_unmapped_area: pid %d addr %lx pgoff %lx len %ld failed error %d\n",
@@ -4754,7 +4855,7 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 	if (ret)
 		return ret;
 
-	vma->vm_flags |= entry->memdesc.ops->vmflags;
+	vm_flags_set(vma, entry->memdesc.ops->vmflags);
 
 	vma->vm_private_data = entry;
 
@@ -4963,6 +5064,7 @@ static int _register_device(struct kgsl_device *device)
 	}
 
 	device->dev->dma_mask = &dma_mask;
+	device->dev->coherent_dma_mask = DMA_BIT_MASK(64);
 	device->dev->dma_parms = &dma_parms;
 
 	dma_set_max_seg_size(device->dev, DMA_BIT_MASK(32));
@@ -5104,6 +5206,8 @@ void kgsl_device_platform_remove(struct kgsl_device *device)
 	_unregister_device(device);
 }
 
+static struct proc_dir_entry *g_aston_kgsl_proc;
+
 void kgsl_core_exit(void)
 {
 	kgsl_exit_page_pools();
@@ -5143,8 +5247,174 @@ void kgsl_core_exit(void)
 	kfree(memfree.list);
 	memset(&memfree, 0, sizeof(memfree));
 
+	if (g_aston_kgsl_proc) {
+		proc_remove(g_aston_kgsl_proc);
+		g_aston_kgsl_proc = NULL;
+	}
 	unregister_chrdev_region(kgsl_driver.major,
 		ARRAY_SIZE(kgsl_driver.devp));
+}
+
+struct aston_kgsl_obs_state g_aston_kgsl_obs = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(g_aston_kgsl_obs.lock),
+	.obs_seq = SEQCNT_ZERO(g_aston_kgsl_obs.obs_seq),
+};
+
+static int aston_kgsl_state_show(struct seq_file *m, void *v)
+{
+	int i, ci, alloc_cnt;
+	unsigned int seq_b, seq_e;
+	bool seq_retried;
+	u64 exit_b, enter_b, enter_a, exit_a;
+	u64 active_b, active_a, ctx_ovf;
+	u32 window_quiescent, ctx_complete;
+
+	/* C3 Writer-Serialized Lockless Seqlock + Dual-Monotonic-Counter Protocol:
+	 * Writers serialize multi-field updates under raw_spin_lock_irqsave(&lock) + seqcount_t obs_seq.
+	 * Reader is 100% lockless; window_quiescent == 1 ONLY if zero writers were active at start
+	 * AND zero writers entered or exited anywhere during the read window! */
+	seq_b = raw_read_seqcount(&g_aston_kgsl_obs.obs_seq);
+	exit_b = (u64)atomic64_read_acquire(&g_aston_kgsl_obs.obs_exit_seq);
+	smp_rmb();
+	enter_b = (u64)atomic64_read_acquire(&g_aston_kgsl_obs.obs_enter_seq);
+	smp_rmb();
+
+	alloc_cnt = atomic_read(&g_aston_kgsl_obs.ctx_alloc_idx);
+	if (alloc_cnt > ASTON_KGSL_CTX_OBS_MAX)
+		alloc_cnt = ASTON_KGSL_CTX_OBS_MAX;
+	ctx_ovf = (u64)atomic64_read(&g_aston_kgsl_obs.ctx_slot_overflow);
+	active_b = (enter_b >= exit_b) ? (enter_b - exit_b) : 0ULL;
+	(void)v;
+	seq_printf(m, "obs_hdr: lock_acquires=%llu enter_begin=%llu exit_begin=%llu active_begin=%llu ctx_created=%llu ctx_slots=%d ctx_overflow=%llu orphan_retire=%llu\n",
+		   enter_b, enter_b, exit_b, active_b,
+		   (u64)atomic64_read(&g_aston_kgsl_obs.ctx_create_seq),
+		   alloc_cnt, ctx_ovf,
+		   (u64)atomic64_read(&g_aston_kgsl_obs.orphan_retire_cnt));
+	seq_printf(m, "pt: ias=%u oas=%u coherent_walk=%u pgsize_bitmap=0x%llx quirks=0x%llx mmu_features=0x%llx\n",
+		   READ_ONCE(g_aston_kgsl_obs.pt_ias),
+		   READ_ONCE(g_aston_kgsl_obs.pt_oas),
+		   READ_ONCE(g_aston_kgsl_obs.pt_coherent_walk),
+		   READ_ONCE(g_aston_kgsl_obs.pt_pgsize_bitmap),
+		   READ_ONCE(g_aston_kgsl_obs.pt_quirks),
+		   READ_ONCE(g_aston_kgsl_obs.mmu_features));
+	seq_printf(m, "map: calls=%llu fails=%llu nents_ne_orig=%llu size_mismatch=%llu block_2m=%llu "
+		   "last_nents=%u/%u last_bytes=0x%llx/0x%llx last_prot=0x%x last_gpuaddr=0x%llx pt_bound=%u\n",
+		   (u64)atomic64_read(&g_aston_kgsl_obs.map_calls),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.map_fails),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.nents_ne_orig_cnt),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.map_size_mismatch_cnt),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.map_2m_block_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_nents),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_orig_nents),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_done_bytes),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_req_bytes),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_prot),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_gpuaddr),
+		   READ_ONCE(g_aston_kgsl_obs.last_map_ttbr0) ? 1U : 0U);
+	seq_printf(m, "boot: stage=%u stage_ns=%llu last_rc=%d pid=%d tid=%d cpu=%d iocoh_param=%u skip_reap_param=%u\n",
+		   READ_ONCE(g_aston_kgsl_obs.boot_stage),
+		   READ_ONCE(g_aston_kgsl_obs.boot_stage_ns),
+		   READ_ONCE(g_aston_kgsl_obs.boot_last_rc),
+		   READ_ONCE(g_aston_kgsl_obs.boot_pid),
+		   READ_ONCE(g_aston_kgsl_obs.boot_tid),
+		   READ_ONCE(g_aston_kgsl_obs.boot_cpu),
+		   READ_ONCE(kgsl_aston_enable_iocoherency) ? 1U : 0U,
+		   READ_ONCE(kgsl_aston_skip_reaperture) ? 1U : 0U);
+	seq_printf(m, "ap: seq=%llu substage=%u cb=%d pid=%d tid=%d cpu=%d enter_ns=%llu stage_ns=%llu "
+		   "reg_rc=%d clk_rc=%d scm1=%d scm2=%d reg_dis_rc=%d\n",
+		   (u64)atomic64_read(&g_aston_kgsl_obs.ap_call_seq),
+		   READ_ONCE(g_aston_kgsl_obs.ap_substage),
+		   READ_ONCE(g_aston_kgsl_obs.ap_cb),
+		   READ_ONCE(g_aston_kgsl_obs.ap_pid),
+		   READ_ONCE(g_aston_kgsl_obs.ap_tid),
+		   READ_ONCE(g_aston_kgsl_obs.ap_cpu),
+		   READ_ONCE(g_aston_kgsl_obs.ap_enter_ns),
+		   READ_ONCE(g_aston_kgsl_obs.ap_stage_ns),
+		   READ_ONCE(g_aston_kgsl_obs.ap_reg_rc),
+		   READ_ONCE(g_aston_kgsl_obs.ap_clk_rc),
+		   READ_ONCE(g_aston_kgsl_obs.ap_scm_rc1),
+		   READ_ONCE(g_aston_kgsl_obs.ap_scm_rc2),
+		   READ_ONCE(g_aston_kgsl_obs.ap_reg_dis_rc));
+	seq_printf(m, "pwr: first_boot=%llu hwsched_boot=%llu power_off=%llu idle_check=%llu disable_slumber=%u "
+		   "ctx_bad=%llu iommu_fault=%llu last_fault_iova=0x%llx last_fault_flags=0x%x\n",
+		   (u64)atomic64_read(&g_aston_kgsl_obs.first_boot_cnt),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.hwsched_boot_cnt),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.power_off_cnt),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.idle_check_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_disable_slumber),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.ctx_bad_cnt),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.iommu_fault_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_fault_iova),
+		   READ_ONCE(g_aston_kgsl_obs.last_fault_flags));
+	seq_printf(m, "fault: enter=%llu mask=0x%x fault_ns=%llu recov_enter=%llu(ns=%llu) recov_lock=%llu(ns=%llu) "
+		   "snap_skip=%llu(ns=%llu) reset_done=%llu(ns=%llu) replay_done=%llu(ns=%llu) recov_done=%llu(ns=%llu)\n",
+		   (u64)atomic64_read(&g_aston_kgsl_obs.fault_enter_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_fault_mask),
+		   READ_ONCE(g_aston_kgsl_obs.last_fault_ns),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.recov_enter_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_recov_enter_ns),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.recov_lock_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_recov_lock_ns),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.snap_skip_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_snap_ns),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.reset_done_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_reset_done_ns),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.replay_done_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_replay_done_ns),
+		   (u64)atomic64_read(&g_aston_kgsl_obs.recov_done_cnt),
+		   READ_ONCE(g_aston_kgsl_obs.last_recov_done_ns));
+	for (i = 0; i < alloc_cnt; i++) {
+		struct aston_kgsl_ctx_obs *c = &g_aston_kgsl_obs.ctx[i];
+		u32 cid = READ_ONCE(c->ctxt_id);
+		u64 subs = (u64)atomic64_read(&c->submit_cnt);
+		u64 rets = (u64)atomic64_read(&c->retire_cnt);
+		char comm_local[16];
+		if (!cid && !subs && !rets)
+			continue;
+		for (ci = 0; ci < (int)sizeof(comm_local); ci++)
+			comm_local[ci] = READ_ONCE(c->comm[ci]);
+		comm_local[sizeof(comm_local) - 1] = '\0';
+		seq_printf(m, "ctx[%d]: id=%u gen=%llu act=%u det=%u pid=%d comm=%s pt_ok=%u reg_rc=%d "
+			   "submits=%llu(ok=%llu err=%llu obj=%llu) last_sub_ts=%u(%u/%u/s=%u rc=%ld ns=%llu) "
+			   "qwrite_ok=%llu(rc=%d ts=%u ns=%llu) db=%llu(ns=%llu) "
+			   "send_done=%llu(err=%llu ret=%d ns=%llu) retires=%llu(ts=%u ns=%llu)\n",
+			   i, cid, READ_ONCE(c->create_gen), READ_ONCE(c->active), READ_ONCE(c->detached),
+			   READ_ONCE(c->pid), comm_local,
+			   READ_ONCE(c->pt_addr) ? 1U : 0U, READ_ONCE(c->reg_rc),
+			   subs,
+			   (u64)atomic64_read(&c->submit_ok_cnt),
+			   (u64)atomic64_read(&c->submit_err_cnt),
+			   (u64)atomic64_read(&c->submit_obj_cnt),
+			   READ_ONCE(c->last_submit_ts), READ_ONCE(c->last_numcmds),
+			   READ_ONCE(c->last_numobjs), READ_ONCE(c->last_numsyncs),
+			   READ_ONCE(c->last_submit_rc), READ_ONCE(c->last_submit_ns),
+			   (u64)atomic64_read(&c->qwrite_ok_cnt),
+			   READ_ONCE(c->last_qwrite_rc),
+			   READ_ONCE(c->last_qwrite_ts),
+			   READ_ONCE(c->last_qwrite_ns),
+			   (u64)atomic64_read(&c->doorbell_cnt),
+			   READ_ONCE(c->last_doorbell_ns),
+			   (u64)atomic64_read(&c->send_done_cnt),
+			   (u64)atomic64_read(&c->send_err_cnt),
+			   READ_ONCE(c->last_send_ret),
+			   READ_ONCE(c->last_send_done_ns),
+			   rets, READ_ONCE(c->last_retire_ts),
+			   READ_ONCE(c->last_retire_ns));
+	}
+	seq_retried = read_seqcount_retry(&g_aston_kgsl_obs.obs_seq, seq_b);
+	enter_a = (u64)atomic64_read_acquire(&g_aston_kgsl_obs.obs_enter_seq);
+	smp_rmb();
+	exit_a = (u64)atomic64_read_acquire(&g_aston_kgsl_obs.obs_exit_seq);
+	seq_e = raw_read_seqcount(&g_aston_kgsl_obs.obs_seq);
+	active_a = (enter_a >= exit_a) ? (enter_a - exit_a) : 0ULL;
+	window_quiescent = (!(seq_b & 1U) && !seq_retried &&
+			    exit_b == enter_b && enter_a == enter_b && exit_a == exit_b) ? 1U : 0U;
+	ctx_complete = (ctx_ovf == 0ULL) ? 1U : 0U;
+	seq_printf(m, "obs_activity: seq_begin=%u seq_end=%u enter_begin=%llu exit_begin=%llu enter_end=%llu exit_end=%llu "
+		   "enter_delta=%llu active_begin=%llu active_end=%llu ctx_complete=%u window_quiescent=%u\n",
+		   seq_b, seq_e, enter_b, exit_b, enter_a, exit_a,
+		   enter_a - enter_b, active_b, active_a, ctx_complete, window_quiescent);
+	return 0;
 }
 
 int __init kgsl_core_init(void)
@@ -5175,7 +5445,7 @@ int __init kgsl_core_init(void)
 		goto err;
 	}
 
-	kgsl_driver.class = class_create(THIS_MODULE, "kgsl");
+	kgsl_driver.class = class_create("kgsl");
 
 	if (IS_ERR(kgsl_driver.class)) {
 		result = PTR_ERR(kgsl_driver.class);
@@ -5251,6 +5521,7 @@ int __init kgsl_core_init(void)
 	memfree.list = kcalloc(MEMFREE_ENTRIES, sizeof(struct memfree_entry),
 		GFP_KERNEL);
 
+	g_aston_kgsl_proc = proc_create_single("aston_kgsl_state", 0400, NULL, aston_kgsl_state_show);
 	place_marker("M - DRIVER KGSL Ready");
 
 	return 0;
@@ -5259,3 +5530,5 @@ err:
 	kgsl_core_exit();
 	return result;
 }
+
+MODULE_IMPORT_NS("DMA_BUF");

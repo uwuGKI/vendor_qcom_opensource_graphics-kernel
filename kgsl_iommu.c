@@ -284,13 +284,7 @@ static int _iopgtbl_unmap(struct kgsl_iommu_pt *pt, u64 gpuaddr, size_t size)
 		goto flush;
 	}
 
-	while (size) {
-		if ((ops->unmap(ops, gpuaddr, PAGE_SIZE, NULL)) != PAGE_SIZE)
-			return -EINVAL;
-
-		gpuaddr += PAGE_SIZE;
-		size -= PAGE_SIZE;
-	}
+	return -EINVAL;
 
 flush:
 	/*
@@ -324,32 +318,79 @@ static size_t _iopgtbl_map_sg(struct kgsl_iommu_pt *pt, u64 gpuaddr,
 	u64 addr = gpuaddr;
 	int ret, i;
 
-	if (ops->map_sg) {
-		ret = ops->map_sg(ops, addr, sgt->sgl, sgt->nents, prot,
-			GFP_KERNEL, &mapped);
-		if (ret) {
-			_iopgtbl_unmap(pt, gpuaddr, mapped);
-			return 0;
-		}
-		return mapped;
-	}
-
-	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
-		size_t size = sg->length;
-		phys_addr_t phys = sg_phys(sg);
-
-		while (size) {
-			ret = ops->map(ops, addr, phys, PAGE_SIZE, prot, GFP_KERNEL);
-
-			if (ret) {
-				_iopgtbl_unmap(pt, gpuaddr, mapped);
-				return 0;
+	{
+		size_t req_bytes = 0;
+		bool log_ne = false;
+		for_each_sg(sgt->sgl, sg, sgt->nents, i)
+			req_bytes += sg->length;
+		aston_kgsl_obs_begin();
+		atomic64_inc(&g_aston_kgsl_obs.map_calls);
+		WRITE_ONCE(g_aston_kgsl_obs.last_map_nents, sgt->nents);
+		WRITE_ONCE(g_aston_kgsl_obs.last_map_orig_nents, sgt->orig_nents);
+		WRITE_ONCE(g_aston_kgsl_obs.last_map_req_bytes, req_bytes);
+		WRITE_ONCE(g_aston_kgsl_obs.last_map_prot, prot);
+		WRITE_ONCE(g_aston_kgsl_obs.last_map_gpuaddr, gpuaddr);
+		WRITE_ONCE(g_aston_kgsl_obs.last_map_ttbr0, pt->ttbr0);
+		if (sgt->nents != sgt->orig_nents) {
+			static int s_ne_log;
+			atomic64_inc(&g_aston_kgsl_obs.nents_ne_orig_cnt);
+			if (s_ne_log < 8) {
+				s_ne_log++;
+				log_ne = true;
 			}
+		}
+		aston_kgsl_obs_end();
+		if (log_ne)
+			pr_info("kgsl_iopgtbl_map_sg: nents=%u != orig_nents=%u req=0x%zx\n",
+				sgt->nents, sgt->orig_nents, req_bytes);
+		for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+			size_t size = sg->length;
+			phys_addr_t phys = sg_phys(sg);
 
-			phys += PAGE_SIZE;
-			mapped += PAGE_SIZE;
-			addr += PAGE_SIZE;
-			size -= PAGE_SIZE;
+			while (size) {
+				size_t pgcount = 0, step_mapped = 0;
+				size_t pgsize = iommu_pgsize(pt->info.cfg.pgsize_bitmap,
+							     addr | phys, addr | phys, size, &pgcount);
+				if (!pgsize || !pgcount) {
+					pgsize = PAGE_SIZE;
+					pgcount = 1;
+				}
+				if (pgsize >= SZ_2M) {
+					aston_kgsl_obs_begin();
+					atomic64_inc(&g_aston_kgsl_obs.map_2m_block_cnt);
+					aston_kgsl_obs_end();
+				}
+				ret = ops->map_pages(ops, addr, phys, pgsize, pgcount,
+						     prot, GFP_KERNEL, &step_mapped);
+				mapped += step_mapped;
+				if (ret) {
+					aston_kgsl_obs_begin();
+					atomic64_inc(&g_aston_kgsl_obs.map_fails);
+					aston_kgsl_obs_end();
+					_iopgtbl_unmap(pt, gpuaddr, mapped);
+					return 0;
+				}
+				phys += step_mapped;
+				addr += step_mapped;
+				size -= step_mapped;
+			}
+		}
+		{
+			bool log_mm = false;
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(g_aston_kgsl_obs.last_map_done_bytes, mapped);
+			if (mapped != req_bytes) {
+				static int s_mm_log;
+				atomic64_inc(&g_aston_kgsl_obs.map_size_mismatch_cnt);
+				if (s_mm_log < 8) {
+					s_mm_log++;
+					log_mm = true;
+				}
+			}
+			aston_kgsl_obs_end();
+			if (log_mm)
+				pr_err("kgsl_iopgtbl_map_sg MISMATCH: req=0x%zx mapped=0x%zx\n",
+				       req_bytes, mapped);
 		}
 	}
 
@@ -431,14 +472,14 @@ static size_t _iopgtbl_map_page_to_range(struct kgsl_iommu_pt *pt,
 	int ret;
 
 	while (range) {
-		ret = ops->map(ops, addr, page_to_phys(page), PAGE_SIZE,
-			prot, GFP_KERNEL);
+		size_t step_mapped = 0;
+		ret = ops->map_pages(ops, addr, page_to_phys(page), PAGE_SIZE, 1,
+				     prot, GFP_KERNEL, &step_mapped);
+		mapped += step_mapped;
 		if (ret) {
 			_iopgtbl_unmap(pt, gpuaddr, mapped);
 			return 0;
 		}
-
-		mapped += PAGE_SIZE;
 		addr += PAGE_SIZE;
 		range -= PAGE_SIZE;
 	}
@@ -562,7 +603,7 @@ static size_t _iommu_map_page_to_range(struct iommu_domain *domain,
 
 	while (range) {
 		int ret = iommu_map(domain, addr, page_to_phys(page),
-			PAGE_SIZE, prot);
+			PAGE_SIZE, prot, GFP_KERNEL);
 		if (ret) {
 			iommu_unmap(domain, gpuaddr, mapped);
 			return 0;
@@ -583,7 +624,7 @@ static ssize_t _iommu_map_sg(struct iommu_domain *domain, u64 gpuaddr,
 	if (gpuaddr & (1ULL << 48))
 		gpuaddr |= 0xffff000000000000;
 
-	return iommu_map_sg(domain, gpuaddr, sgt->sgl, sgt->orig_nents, prot);
+	return iommu_map_sg(domain, gpuaddr, sgt->sgl, sgt->orig_nents, prot, GFP_KERNEL);
 }
 
 static int
@@ -1169,6 +1210,11 @@ static int kgsl_iommu_fault_handler(struct kgsl_mmu *mmu,
 static int kgsl_iommu_default_fault_handler(struct iommu_domain *domain,
 	struct device *dev, unsigned long addr, int flags, void *token)
 {
+	aston_kgsl_obs_begin();
+	atomic64_inc(&g_aston_kgsl_obs.iommu_fault_cnt);
+	WRITE_ONCE(g_aston_kgsl_obs.last_fault_iova, addr);
+	WRITE_ONCE(g_aston_kgsl_obs.last_fault_flags, flags);
+	aston_kgsl_obs_end();
 	struct kgsl_mmu *mmu = token;
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
@@ -1341,9 +1387,104 @@ int kgsl_set_smmu_aperture(struct kgsl_device *device,
 	if (!test_bit(KGSL_MMU_SMMU_APERTURE, &device->mmu.features))
 		return 0;
 
-	ret = qcom_scm_kgsl_set_smmu_aperture(context->cb_num);
-	if (ret == -EBUSY)
+	{
+		struct kgsl_iommu *iommu = &device->mmu.iommu;
+		u64 ap_seq;
+		int reg_rc = 0, clk_rc = 0, rdis_rc = 0;
+		aston_kgsl_obs_begin();
+		ap_seq = (u64)atomic64_inc_return(&g_aston_kgsl_obs.ap_call_seq);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cb, context->cb_num);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_pid, current->tgid);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_tid, current->pid);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_enter_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, READ_ONCE(g_aston_kgsl_obs.ap_enter_ns));
+		WRITE_ONCE(g_aston_kgsl_obs.ap_reg_rc, 0);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_clk_rc, 0);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_scm_rc1, -999);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_scm_rc2, -999);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_reg_dis_rc, 0);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 1U);
+		aston_kgsl_obs_end();
+
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 2U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		aston_kgsl_obs_end();
+		if (!IS_ERR_OR_NULL(iommu->cx_gdsc)) {
+			reg_rc = regulator_enable(iommu->cx_gdsc);
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(g_aston_kgsl_obs.ap_reg_rc, reg_rc);
+			aston_kgsl_obs_end();
+			WARN_ON(reg_rc);
+		}
+
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 3U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		aston_kgsl_obs_end();
+		clk_rc = clk_bulk_prepare_enable(iommu->num_clks, iommu->clks);
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_clk_rc, clk_rc);
+		aston_kgsl_obs_end();
+		WARN_ON(clk_rc);
+		atomic_inc(&iommu->clk_enable_count);
+
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 4U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		aston_kgsl_obs_end();
 		ret = qcom_scm_kgsl_set_smmu_aperture(context->cb_num);
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_scm_rc1, ret);
+		aston_kgsl_obs_end();
+		if (ret == -EBUSY) {
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 5U);
+			WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+			WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+			aston_kgsl_obs_end();
+			ret = qcom_scm_kgsl_set_smmu_aperture(context->cb_num);
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(g_aston_kgsl_obs.ap_scm_rc2, ret);
+			aston_kgsl_obs_end();
+		}
+
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 6U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		aston_kgsl_obs_end();
+		atomic_dec(&iommu->clk_enable_count);
+		WARN_ON(atomic_read(&iommu->clk_enable_count) < 0);
+		clk_bulk_disable_unprepare(iommu->num_clks, iommu->clks);
+
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 7U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		aston_kgsl_obs_end();
+		if (!IS_ERR_OR_NULL(iommu->cx_gdsc)) {
+			rdis_rc = regulator_disable(iommu->cx_gdsc);
+			aston_kgsl_obs_begin();
+			WRITE_ONCE(g_aston_kgsl_obs.ap_reg_dis_rc, rdis_rc);
+			aston_kgsl_obs_end();
+		}
+
+		aston_kgsl_obs_begin();
+		WRITE_ONCE(g_aston_kgsl_obs.ap_substage, 8U);
+		WRITE_ONCE(g_aston_kgsl_obs.ap_stage_ns, ktime_get_ns());
+		WRITE_ONCE(g_aston_kgsl_obs.ap_cpu, raw_smp_processor_id());
+		aston_kgsl_obs_end();
+		dev_info(&device->pdev->dev,
+			 "kgsl_set_smmu_aperture[seq=%llu](cb=%d pid=%d/%d) rc=%d (reg=%d clk=%d scm1=%d scm2=%d rdis=%d)\n",
+			 ap_seq, context->cb_num, current->tgid, current->pid, ret,
+			 reg_rc, clk_rc, READ_ONCE(g_aston_kgsl_obs.ap_scm_rc1),
+			 READ_ONCE(g_aston_kgsl_obs.ap_scm_rc2), rdis_rc);
+	}
 
 	if (ret)
 		dev_err(&device->pdev->dev, "Unable to set the SMMU aperture: %d. The aperture needs to be set to use per-process pagetables\n",
@@ -1383,9 +1524,18 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
 	if (!cfg)
 		return -ENODEV;
 
-	pt->info = adreno_smmu->pgtbl_info;
+	memset(&pt->info, 0, sizeof(pt->info));
 	pt->info.cfg = *cfg;
-	pt->info.cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
+	aston_kgsl_obs_begin();
+	WRITE_ONCE(g_aston_kgsl_obs.pt_ias, pt->info.cfg.ias);
+	WRITE_ONCE(g_aston_kgsl_obs.pt_oas, pt->info.cfg.oas);
+	WRITE_ONCE(g_aston_kgsl_obs.pt_coherent_walk, pt->info.cfg.coherent_walk ? 1U : 0U);
+	WRITE_ONCE(g_aston_kgsl_obs.pt_pgsize_bitmap, pt->info.cfg.pgsize_bitmap);
+	WRITE_ONCE(g_aston_kgsl_obs.pt_quirks, pt->info.cfg.quirks);
+	if (ctx && ctx->kgsldev)
+		WRITE_ONCE(g_aston_kgsl_obs.mmu_features, ctx->kgsldev->mmu.features);
+	aston_kgsl_obs_end();
+	pt->info.cfg.quirks &= ~(IO_PGTABLE_QUIRK_ARM_TTBR1 | IO_PGTABLE_QUIRK_ARM_OUTER_WBWA);
 	pt->info.cfg.tlb = &kgsl_iopgtbl_tlb_ops;
 	pt->pgtbl_ops = qcom_alloc_io_pgtable_ops(QCOM_ARM_64_LPAE_S1, &pt->info, domain);
 
@@ -1626,6 +1776,9 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 static void _iommu_context_set_prr(struct kgsl_mmu *mmu,
 		struct kgsl_iommu_context *ctx)
 {
+	(void)mmu; (void)ctx;
+	return;
+#if 0
 	struct kgsl_iommu *iommu = &mmu->iommu;
 	struct page *page = kgsl_vbo_zero_page;
 	u32 val;
@@ -1652,6 +1805,7 @@ static void _iommu_context_set_prr(struct kgsl_mmu *mmu,
 
 	/* Make sure all of the preceding writes have posted */
 	wmb();
+#endif
 }
 
 static void kgsl_iommu_configure_gpu_sctlr(struct kgsl_mmu *mmu,
@@ -1699,7 +1853,7 @@ static int kgsl_iommu_start(struct kgsl_mmu *mmu)
 	kgsl_iommu_enable_clk(mmu);
 
 	/* Set the following registers only when the MMU type is QSMMU */
-	if (mmu->subtype != KGSL_IOMMU_SMMU_V500) {
+	if (0 && mmu->subtype != KGSL_IOMMU_SMMU_V500) {
 		/* Enable hazard check from GPU_SMMU_HUM_CFG */
 		writel_relaxed(0x02, iommu->regbase + 0x6800);
 
@@ -2352,9 +2506,9 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 	dev_set_drvdata(&pdev->dev, &context->adreno_smmu);
 
 	/* Create a new context */
-	context->domain = iommu_domain_alloc(&platform_bus_type);
-	if (!context->domain) {
-		/*FIXME: Put back the pdev here? */
+	context->domain = iommu_paging_domain_alloc(&context->pdev->dev);
+	if (IS_ERR_OR_NULL(context->domain)) {
+		context->domain = NULL;
 		return -ENODEV;
 	}
 
@@ -2479,7 +2633,7 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 	context->pdev = pdev;
 	ratelimit_default_init(&context->ratelimit);
 
-	context->domain = iommu_domain_alloc(&platform_bus_type);
+	context->domain = iommu_paging_domain_alloc(&context->pdev->dev);
 	if (!context->domain) {
 		/* FIXME: put away the device */
 		return -ENODEV;
@@ -2487,11 +2641,9 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 
 	ret = qcom_iommu_set_secure_vmid(context->domain, secure_vmid);
 	if (ret) {
-		dev_err(&device->pdev->dev, "Unable to set the secure VMID: %d\n", ret);
 		iommu_domain_free(context->domain);
 		context->domain = NULL;
-
-		/* FIXME: put away the device */
+		mmu->secured = false;
 		return ret;
 	}
 
@@ -2552,7 +2704,9 @@ static void kgsl_iommu_check_config(struct kgsl_mmu *mmu,
 	phandle = of_parse_phandle(node, "iommus", 0);
 
 	if (phandle) {
-		if (of_device_is_compatible(phandle, "qcom,qsmmu-v500"))
+		if (of_device_is_compatible(phandle, "qcom,qsmmu-v500") ||
+		    of_device_is_compatible(phandle, "qcom,smmu-500") ||
+		    of_device_is_compatible(phandle, "arm,mmu-500"))
 			mmu->subtype = KGSL_IOMMU_SMMU_V500;
 		if (of_device_is_compatible(phandle, "qcom,adreno-smmu"))
 			set_bit(KGSL_MMU_IOPGTABLE, &mmu->features);
@@ -2664,7 +2818,7 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
 	 * Only support VBOs on MMU500 hardware that supports the PRR
 	 * marker register to ignore writes to the zero page
 	 */
-	if ((mmu->subtype == KGSL_IOMMU_SMMU_V500) &&
+	if (0 && (mmu->subtype == KGSL_IOMMU_SMMU_V500) &&
 			test_bit(KGSL_MMU_SUPPORT_VBO, &mmu->features)) {
 		/*
 		 * We need to allocate a page because we need a known physical

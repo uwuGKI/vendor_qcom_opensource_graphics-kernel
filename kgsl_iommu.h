@@ -7,6 +7,7 @@
 #define __KGSL_IOMMU_H
 
 #include <linux/adreno-smmu-priv.h>
+#include <linux/qcom-io-pgtable.h>
 #include <linux/io-pgtable.h>
 /*
  * These defines control the address range for allocations that

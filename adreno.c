@@ -1084,6 +1084,13 @@ static int adreno_probe_llcc(struct adreno_device *adreno_dev,
 {
 	int ret;
 
+	/* If no 6.18 qcom,sm8550-llcc node is active, skip optional GPU LLCC slices cleanly */
+	if (!of_find_compatible_node(NULL, NULL, "qcom,sm8550-llcc")) {
+		adreno_dev->gpu_llc_slice = NULL;
+		adreno_dev->gpuhtw_llc_slice = NULL;
+		return 0;
+	}
+
 	/* Get the system cache slice descriptor for GPU */
 	adreno_dev->gpu_llc_slice = llcc_slice_getd(LLCC_GPU);
 	ret = PTR_ERR_OR_ZERO(adreno_dev->gpu_llc_slice);
@@ -1203,6 +1210,7 @@ int adreno_device_probe(struct platform_device *pdev,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct device *dev = &pdev->dev;
 	unsigned int priv = 0;
+	bool components_bound = false;
 	int status;
 	u32 size;
 
@@ -1251,14 +1259,14 @@ int adreno_device_probe(struct platform_device *pdev,
 	if (ADRENO_GPUREV(adreno_dev) >= 600)
 		kgsl_mmu_set_feature(device, KGSL_MMU_SMMU_APERTURE);
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_IOCOHERENT))
+	if (kgsl_aston_enable_iocoherency && ADRENO_FEATURE(adreno_dev, ADRENO_IOCOHERENT))
 		kgsl_mmu_set_feature(device, KGSL_MMU_IO_COHERENT);
 
 	/*
 	 * Support VBOs on hardware where HLOS has access to PRR registers
 	 * configuration.
 	 */
-	if (!adreno_is_a650(adreno_dev))
+	if (0 && !adreno_is_a650(adreno_dev))
 		kgsl_mmu_set_feature(device, KGSL_MMU_SUPPORT_VBO);
 
 	device->pwrctrl.bus_width = adreno_dev->gpucore->bus_width;
@@ -1291,6 +1299,7 @@ int adreno_device_probe(struct platform_device *pdev,
 	status = component_bind_all(dev, NULL);
 	if (status)
 		goto err;
+	components_bound = true;
 
 	status = kgsl_request_irq(pdev, "kgsl_3d0_irq", adreno_irq_handler, device);
 	if (status < 0)
@@ -1376,7 +1385,8 @@ int adreno_device_probe(struct platform_device *pdev,
 err:
 	device->pdev = NULL;
 
-	component_unbind_all(dev, NULL);
+	if (components_bound)
+		component_unbind_all(dev, NULL);
 
 	kgsl_bus_close(device);
 
@@ -3369,11 +3379,15 @@ static int adreno_probe(struct platform_device *pdev)
 			&adreno_ops, match);
 }
 
-static int adreno_remove(struct platform_device *pdev)
+#include <linux/moduleparam.h>
+bool kgsl_aston_enable_iocoherency = true;
+module_param_named(enable_iocoherency, kgsl_aston_enable_iocoherency, bool, 0444);
+bool kgsl_aston_skip_reaperture = false;
+module_param_named(skip_reaperture, kgsl_aston_skip_reaperture, bool, 0444);
+
+static void adreno_remove(struct platform_device *pdev)
 {
 	component_master_del(&pdev->dev, &adreno_ops);
-
-	return 0;
 }
 
 #if IS_ENABLED(CONFIG_QCOM_KGSL_HIBERNATION)
@@ -3625,5 +3639,5 @@ MODULE_DESCRIPTION("3D Graphics driver");
 MODULE_LICENSE("GPL v2");
 MODULE_SOFTDEP("pre: arm_smmu nvmem_qfprom socinfo");
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_IMPORT_NS("DMA_BUF");
 #endif
